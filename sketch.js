@@ -178,8 +178,22 @@ function spawnFromBands() {
 // cube: z-axis carries pitch (sub bass deep back → air deep front), y
 // stratifies by group (bass top, mid middle, high bottom). x adds gentle
 // per-band horizontal stagger so adjacent bands don't perfectly line up.
-// Returns soma {x,y,z} in voxel coords with modest random jitter.
-const BAND_ZONE_JITTER_FRAC = 0.10;     // ±10% of grid half-extent
+// On top of the fixed zone, the locus DRIFTS slowly via Perlin noise so a
+// band's bursts don't keep erupting from the exact same spot — the home point
+// wanders coherently over time. A small per-burst random jitter sits on top
+// so even two quick successive bursts don't stack on the same voxel.
+const BAND_ZONE_JITTER_FRAC = 0.10;     // ±10% of half-extent — per-burst random scatter
+const BAND_DRIFT_FRAC       = 0.30;     // drift amplitude as fraction of half-extent
+const BAND_DRIFT_SPEED      = 0.0014;   // Perlin time step per frame (↑ = faster wander)
+
+// Smooth per-(band,axis) drift offset in voxel units. Independent Perlin lanes
+// (far-apart input offsets decorrelate the streams) advanced by frameTickV7, so
+// each band's home point traces its own slow, organic path through the cube.
+function _bandDriftOffset(bandIdx, axis) {
+  const n = noise(bandIdx * 17.3 + axis * 101.7 + frameTickV7 * BAND_DRIFT_SPEED);
+  return (n - 0.5) * 2 * (VOXEL_GRID / 2) * BAND_DRIFT_FRAC;
+}
+
 function _bandZoneSoma(bandIdx) {
   const r = frequencyRanges[bandIdx];
   const half = VOXEL_GRID / 2;
@@ -196,9 +210,9 @@ function _bandZoneSoma(bandIdx) {
   const xOff = ((bandIdx % 2 === 0) ? -0.18 : 0.18) * half;
   const jit = half * BAND_ZONE_JITTER_FRAC;
   return {
-    x: _clamp(Math.round(cx + xOff + (Math.random() - 0.5) * jit * 2)),
-    y: _clamp(Math.round(cy + yOff + (Math.random() - 0.5) * jit * 2)),
-    z: _clamp(Math.round(cz + zOff + (Math.random() - 0.5) * jit * 2))
+    x: _clamp(Math.round(cx + xOff + _bandDriftOffset(bandIdx, 0) + (Math.random() - 0.5) * jit * 2)),
+    y: _clamp(Math.round(cy + yOff + _bandDriftOffset(bandIdx, 1) + (Math.random() - 0.5) * jit * 2)),
+    z: _clamp(Math.round(cz + zOff + _bandDriftOffset(bandIdx, 2) + (Math.random() - 0.5) * jit * 2))
   };
 }
 

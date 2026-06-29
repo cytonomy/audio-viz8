@@ -309,6 +309,7 @@ class Burst {
                    : energy * (1 - t * structFalloff);
       const vi = this.nodes[i];
       if (voxStructure[vi] < want) voxStructure[vi] = want;
+      if (want > 0) markVoxelActive(vi);   // track lit voxel for O(lit) decay/render
       // Time-shifted color: depth offset + age offset, wrapping through palette.
       const colorT = (t + ageOffset) % 1;
       const color = _lerpPalette(this.palette, colorT);
@@ -328,6 +329,7 @@ class Burst {
         const want = energy * falloff * 1.3;
         const vi = this.nodes[i];
         if (voxSignal[vi] < want) voxSignal[vi] = want;
+        if (want > 0) markVoxelActive(vi);   // track lit voxel for O(lit) decay/render
       }
     }
 

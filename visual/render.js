@@ -49,16 +49,19 @@ function renderVoxels(p, _hideBandUnused) {
   const N = VOXEL_COUNT;
 
   // ─── Stage 1: prefilter to lit voxels with adaptive threshold ───
+  // Iterate ONLY the active (lit) voxel list, not all VOXEL_COUNT — this is
+  // the other half of the GRID=160 perf fix (the first half is decayVoxels()).
   let count = 0;
   const buf = _litBuf;
   const breath = (0.3 + globalBreath * 0.7);
   const cap = MAX_RENDER_VOXELS;
   const thresh = _dynThresh;
 
-  for (let i = 0; i < N; i++) {
+  for (let a = 0; a < voxActiveCount; a++) {
+    const i = voxActiveList[a];
     const structure = voxStructure[i];
     const signal = voxSignal[i];
-    if (structure === 0 && signal === 0) continue;     // fast reject zero voxels
+    if (structure === 0 && signal === 0) continue;     // safety; active list should already exclude these
     let b = structure * breath + signal;
     if (b > 1) b = 1;
     if (b < thresh) continue;

@@ -30,13 +30,72 @@ let hudVisible = false;
 // Net effect: a brief loud band fires a small burst; sustained loud bands
 // fire larger bursts ("batched/aggregated signal"). Sustain re-fire disabled
 // (set to a very large number) so every burst feels like a discrete event.
-const BAND_SPAWN_LEVEL = 1.4;        // v8: ↑ from 1.2 — more decisive trigger
-const BAND_REFRACTORY = 72;          // v8: 2× v7 — sparser per-band cadence
-const BAND_SUSTAIN_INTERVAL = 9999;  // disabled — no sustain re-fires
-const BAND_ACCUM_SAT = 30;           // v8: ↑ — bigger accumulator window before saturation
-const bandLastSpawn = new Array(14).fill(-999);
-const bandWasAbove = new Array(14).fill(false);
-const bandEnergyAccum = new Array(14).fill(0);
+// v8 onset detection: per-band SPECTRAL FLUX with ADAPTIVE THRESHOLD.
+// Grounded in Bello et al. 2005 (Eq. 21) + the online median+MAD variant
+// widely used in streaming anomaly detection. Per band, per frame:
+//   flux        = max(0, currentEnergy - lastEnergy)     -- positive Δ only
+//   median      = median of last W flux samples
+//   MAD         = 1.4826 · median(|flux - median|)        -- robust σ
+//   threshold   = median + λ · max(MAD, ε)
+//   fires       = flux > threshold  AND  refractory clear
+// Why median+MAD on flux: both center (median) AND scale (MAD) are outlier-
+// robust, so a "boom da da boom da da" kick pattern at <50% duty cycle has
+// most window samples near zero → median stays low → kick peaks remain many
+// σ above the threshold forever. A constant tone has flux ≈ 0 everywhere
+// → never fires. (A constant tone WITH steady AM at the same period could
+// raise the median; not a realistic music case.)
+const BAND_REFRACTORY = 36;          // ~600ms between fires per band (>100 BPM cap)
+const BAND_WINDOW = 120;             // 2 seconds of flux history at 60fps
+const BAND_MIN_SAMPLES = 12;         // need this many samples before stats are trusted
+const BAND_MAD_FLOOR = 1e-4;         // silence guard: prevents MAD=0 blowups
+const bandLastSpawn   = new Array(14).fill(-999);
+const bandLastEnergy  = new Array(14).fill(0);
+const bandHistory     = Array.from({length: 14}, () => new Float32Array(BAND_WINDOW));
+const bandHistoryWrite = new Array(14).fill(0);
+const bandHistoryCount = new Array(14).fill(0);
+// Scratch buffer reused across band stat computations (avoid GC churn).
+const _bandSortScratch = new Float32Array(BAND_WINDOW);
+const _bandDevScratch  = new Float32Array(BAND_WINDOW);
+
+// Per-band λ gradient: bass needs a stronger transient (~2.6σ) to fire,
+// treble is more sensitive (~1.7σ). Linear by index 0..13. Combined with
+// the per-band lifespan/nodes gradient = bass plays "punchy", treble plays
+// "delicate persistent shimmer".
+function _bandLambdaFor(i) {
+  const t = i / 13;
+  return 2.6 - t * 0.9;             // sub-bass 2.6 → air 1.7
+}
+
+// Compute median + MAD of band i's flux history. Returns null if not enough
+// samples (cold start). Uses sort on a fresh scratch view each call —
+// O(W log W) per band per frame ≈ 800 ops × 14 bands = 11k ops/frame; trivial.
+function _bandStats(i) {
+  const n = bandHistoryCount[i];
+  if (n < BAND_MIN_SAMPLES) return null;
+  const hist = bandHistory[i];
+  const arr = _bandSortScratch.subarray(0, n);
+  for (let k = 0; k < n; k++) arr[k] = hist[k];
+  arr.sort();
+  const median = arr[n >> 1];
+  const dev = _bandDevScratch.subarray(0, n);
+  for (let k = 0; k < n; k++) dev[k] = Math.abs(hist[k] - median);
+  dev.sort();
+  const mad = dev[n >> 1] * 1.4826;
+  const sigma = Math.max(mad, BAND_MAD_FLOOR);
+  return { median, sigma };
+}
+function _bandLifespanFor(i) {
+  const t = i / 13;
+  return Math.round(80 + t * 220);   // 80 (bass: short) → 300 (air: long)
+}
+function _bandApFramesFor(i) {
+  const t = i / 13;
+  return Math.round(45 + t * 70);    // 45 (bass) → 115 (air)
+}
+function _bandBaseNodesFor(i) {
+  const t = i / 13;
+  return Math.round(140 - t * 80);   // 140 (bass: chunky) → 60 (air: slender)
+}
 
 const ENTITY_SPAWN_LEVEL = 0.65;     // v8: ↑ from 0.55 — even more decisive
 const ENTITY_REFRACTORY = {          // v8: ~1.6× v7 — sparser overall
@@ -95,9 +154,11 @@ function draw() {
     frameTickV7++;
     profileFrame();
     if (typeof window.__v7Pitch !== "undefined") window.__v7Pitch.tick();
-    const fires = detectEntities();
+    // v8: entity detection runs (cheap, populates HUD bars) but no entity
+    // bursts spawn — the visual is purely frequency-range-driven via the
+    // 14-band pitch mapping in spawnFromBands().
+    detectEntities();
     spawnFromBands();
-    spawnFromEntities(fires);
     decayVoxels();
     stepBursts();
   }
@@ -117,40 +178,95 @@ function draw() {
   _renderEntityBars();
 }
 
-// ─── Band burst spawning ────────────────────────────────────────────
-// For each band: accumulate relativeEnergy every frame; on threshold-cross
-// (rising edge, refractory clear) fire with intensity = accumulator / SAT,
-// then reset accumulator. Color is the global radial palette — no band hue.
+// ─── Band burst spawning (v8: spectral flux + median+MAD adaptive) ──
+// Per frame:
+//   1. For each band, compute flux = max(0, currentEnergy - lastEnergy)
+//   2. Push flux to that band's rolling history (BAND_WINDOW samples)
+//   3. Compute median + MAD of history → adaptive threshold = median + λ·MAD
+//   4. Eligible to fire iff flux > threshold AND refractory clear
+//   5. Among all eligible, pick the one with highest (flux - median)/σ
+//   6. Stash median, sigma, threshold, sigmas on the band record for HUD
 function spawnFromBands() {
   if (mutebands) return;
   if (rms < SILENCE_GATE_RMS) {
-    // Below silence floor — also drain accumulators so a long quiet pause
-    // doesn't leave residual energy that pops on the first real signal.
-    for (let i = 0; i < bandEnergyAccum.length; i++) bandEnergyAccum[i] = 0;
+    // Silence: clear lastEnergy so the next sound's flux starts from zero.
+    for (let i = 0; i < frequencyRanges.length; i++) bandLastEnergy[i] = 0;
     return;
   }
+
+  let dominantIdx = -1;
+  let dominantSigmas = 0;
   for (let i = 0; i < frequencyRanges.length; i++) {
+    const e = frequencyRanges[i].currentEnergy || 0;
+    const flux = Math.max(0, e - bandLastEnergy[i]);
+    bandLastEnergy[i] = e;
+
+    // Append flux to ring buffer
+    bandHistory[i][bandHistoryWrite[i]] = flux;
+    bandHistoryWrite[i] = (bandHistoryWrite[i] + 1) % BAND_WINDOW;
+    if (bandHistoryCount[i] < BAND_WINDOW) bandHistoryCount[i]++;
+
+    const stats = _bandStats(i);
+    if (!stats) continue;     // cold start, not enough samples yet
+
+    const lambda = _bandLambdaFor(i);
+    const threshold = stats.median + lambda * stats.sigma;
+    const sigmas = (flux - stats.median) / stats.sigma;
+
+    // Stash on band record for HUD display.
     const r = frequencyRanges[i];
-    const re = r.relativeEnergy || 0;
-    const above = re > BAND_SPAWN_LEVEL;
-    // Only accumulate ABOVE-threshold energy — ambient quiet bands don't pool.
-    if (above) bandEnergyAccum[i] += (re - BAND_SPAWN_LEVEL);
-    const sinceLast = frameTickV7 - bandLastSpawn[i];
-    const isRisingEdge = above && !bandWasAbove[i] && sinceLast > BAND_REFRACTORY;
-    const isSustainTick = above && bandWasAbove[i] && sinceLast > BAND_SUSTAIN_INTERVAL;
-    if (isRisingEdge || isSustainTick) {
-      // Hybrid intensity: max of (current spike loudness) and (accumulated
-      // above-threshold energy). Single sharp transients still register;
-      // sustained loud periods get the accumulation bonus.
-      const peakIntensity = Math.min(1, (re - BAND_SPAWN_LEVEL) / 2.5);
-      const accumIntensity = Math.min(1, bandEnergyAccum[i] / BAND_ACCUM_SAT);
-      const intensity = Math.max(peakIntensity, accumIntensity);
-      _spawnBandBurst(i, intensity);
-      bandLastSpawn[i] = frameTickV7;
-      bandEnergyAccum[i] = 0;
+    r.fluxValue = flux;
+    r.fluxMedian = stats.median;
+    r.fluxSigma = stats.sigma;
+    r.fluxThreshold = threshold;
+    r.fluxSigmasAbove = sigmas;
+
+    // Eligible: flux above adaptive threshold AND refractory clear.
+    if (flux > threshold) {
+      const sinceLast = frameTickV7 - bandLastSpawn[i];
+      if (sinceLast > BAND_REFRACTORY && sigmas > dominantSigmas) {
+        dominantIdx = i;
+        dominantSigmas = sigmas;
+      }
     }
-    bandWasAbove[i] = above;
   }
+
+  if (dominantIdx >= 0) {
+    const lambda = _bandLambdaFor(dominantIdx);
+    // Intensity: σ above λ-threshold, saturating at +4σ → 1.0. Floor at 0.2
+    // so even minimum-fire bursts have a visible footprint.
+    const intensity = Math.max(0.2, Math.min(1, (dominantSigmas - lambda) / 4));
+    _spawnBandBurst(dominantIdx, intensity);
+    bandLastSpawn[dominantIdx] = frameTickV7;
+  }
+}
+
+// Pitch-to-position mapping (v5 idea in 3D). Band index → 3D zone in the
+// cube: z-axis carries pitch (sub bass deep back → air deep front), y
+// stratifies by group (bass top, mid middle, high bottom). x adds gentle
+// per-band horizontal stagger so adjacent bands don't perfectly line up.
+// Returns soma {x,y,z} in voxel coords with modest random jitter.
+const BAND_ZONE_JITTER_FRAC = 0.10;     // ±10% of grid half-extent
+function _bandZoneSoma(bandIdx) {
+  const r = frequencyRanges[bandIdx];
+  const half = VOXEL_GRID / 2;
+  const cx = (VOXEL_GRID - 1) / 2;
+  const cy = (VOXEL_GRID - 1) / 2;
+  const cz = (VOXEL_GRID - 1) / 2;
+  // z by band index 0..13 → -0.85..+0.85 of half-cube
+  const zT = bandIdx / (frequencyRanges.length - 1);    // 0..1
+  const zOff = (zT - 0.5) * 1.7 * half;                 // -0.85*half..+0.85*half
+  // y stratification by group
+  const yOff = (r.group === "bass" ?  0.45
+              : r.group === "high" ? -0.45 : 0) * half;
+  // x gentle stagger: alternating bands offset opposite sides
+  const xOff = ((bandIdx % 2 === 0) ? -0.18 : 0.18) * half;
+  const jit = half * BAND_ZONE_JITTER_FRAC;
+  return {
+    x: _clamp(Math.round(cx + xOff + (Math.random() - 0.5) * jit * 2)),
+    y: _clamp(Math.round(cy + yOff + (Math.random() - 0.5) * jit * 2)),
+    z: _clamp(Math.round(cz + zOff + (Math.random() - 0.5) * jit * 2))
+  };
 }
 
 // All tree lengths scale with grid resolution so the visual density of a
@@ -216,21 +332,35 @@ function _voicePaletteForPitch() {
   ];
 }
 
+// Per-band 5-stop palette synthesized from the band's hue. Core stays
+// strongly saturated in the band's nominal hue; tip drifts ~30° forward
+// on the color wheel and brightens to a washed pastel. Combined with v8's
+// time-driven (depthFrac + age·0.003) palette index, each band burst has
+// a recognizable hue identity but the tip color cycles as the burst ages.
+function _bandPalette(hue) {
+  return [
+    hslToRgb(hue,        95, 22),   // deep saturated core
+    hslToRgb(hue,        90, 42),
+    hslToRgb(hue,        85, 60),   // band's nominal hue
+    hslToRgb(hue + 15,   75, 75),
+    hslToRgb(hue + 32,   60, 88)    // washed bright tip
+  ];
+}
+
 function _spawnBandBurst(bandIdx, intensity) {
   const r = frequencyRanges[bandIdx];
-  const baseNodes = r.group === "bass" ? 130 : r.group === "high" ? 70 : 100;
   spawnBurst(
-    _centerSoma(),
+    _bandZoneSoma(bandIdx),
     r.rgb,
     r.rgb,
     {
       kind: "band",
       label: r.name,
       intensity,
-      paletteKey: "band",
-      lifespan: r.group === "bass" ? 195 : r.group === "high" ? 100 : 145,  // ↑ ~1.7× — bursts persist longer
-      apFrames: r.group === "bass" ? 81 : r.group === "high" ? 42 : 54,     // ↑ ~1.5× more — AP wave reveals tree slower
-      targetNodes: Math.round(baseNodes * _GRID_TREE_SCALE * (0.6 + intensity * 1.2))
+      dynamicPalette: _bandPalette(r.hue),
+      lifespan: _bandLifespanFor(bandIdx),
+      apFrames: _bandApFramesFor(bandIdx),
+      targetNodes: Math.round(_bandBaseNodesFor(bandIdx) * _GRID_TREE_SCALE * (0.6 + intensity * 1.2))
     }
   );
 }
@@ -296,18 +426,59 @@ function _clamp(v) {
   return Math.max(1, Math.min(VOXEL_GRID - 2, v));
 }
 
+// v8 HUD: per-band row in the band's own RGB color. Bar visualizes flux
+// against its adaptive threshold — threshold sits at the midpoint (char 6),
+// so bars past the middle mean the band is above-threshold (firing-eligible).
+// Numerics show current energy + σ-above-median for flux. Dominant band
+// (the one that actually fired) bold-highlighted.
 function _renderEntityBars() {
   if (!entitiesEl || !audioReady) return;
-  const names = ["kick", "snare", "hat", "voice", "brass", "synth", "pad"];
-  const lines = names.map(n => {
-    const v = entityFireLevels[n] || 0;
-    const bars = Math.round(v * 12);
-    const lit = "█".repeat(bars);
-    const dim = "·".repeat(12 - bars);
-    return `<div><span class="name">${n.toUpperCase()}</span> <span class="lit">${lit}</span><span class="bar">${dim}</span></div>`;
+
+  // Recompute dominant band (same selection rule as spawnFromBands).
+  let dominantIdx = -1;
+  let dominantSigmas = 0;
+  for (let i = 0; i < frequencyRanges.length; i++) {
+    const r = frequencyRanges[i];
+    if (r.fluxValue === undefined || r.fluxThreshold === undefined) continue;
+    if (r.fluxValue > r.fluxThreshold && r.fluxSigmasAbove > dominantSigmas) {
+      dominantSigmas = r.fluxSigmasAbove;
+      dominantIdx = i;
+    }
+  }
+
+  const lines = frequencyRanges.map((r, i) => {
+    const e = r.currentEnergy || 0;
+    const flux = r.fluxValue || 0;
+    const thr = r.fluxThreshold || 0;
+    const sg = r.fluxSigmasAbove || 0;
+    const rgb = r.rgb;
+    const colorCss = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+
+    // Bar: flux as fraction of (2 × threshold). Threshold marker always at
+    // char 6 (midpoint of 12) so bars past midpoint = firing.
+    let barFrac = thr > 0 ? flux / (2 * thr) : 0;
+    if (barFrac > 1) barFrac = 1;
+    const bars = Math.max(0, Math.min(12, Math.round(barFrac * 12)));
+    let bar = "";
+    for (let k = 0; k < 12; k++) {
+      if (k < bars) bar += "█";
+      else if (k === 6) bar += "│";   // threshold marker at midpoint
+      else bar += "·";
+    }
+
+    const isDominant = i === dominantIdx;
+    const nameWeight = isDominant ? "font-weight:700;" : "";
+    const sigmaStr = (sg >= 0 ? "+" : "") + sg.toFixed(1) + "σ";
+
+    return `<div style="line-height:1.45;">`
+      + `<span style="display:inline-block;min-width:78px;text-align:left;color:${colorCss};${nameWeight}">${r.name.toUpperCase()}</span>`
+      + ` <span style="color:${colorCss};letter-spacing:0;">${bar}</span>`
+      + ` <span style="color:#666;font-size:10px;">e=${e.toFixed(3)} Δ${sigmaStr}</span>`
+      + `</div>`;
   });
+
   const litCount = typeof renderLitCount === "function" ? renderLitCount() : 0;
-  lines.push(`<div style="margin-top:6px;color:#444;">bursts ${BURSTS.length}/${BURST_CAP} · lit ${litCount}/${MAX_RENDER_VOXELS}</div>`);
+  lines.push(`<div style="margin-top:6px;color:#444;font-size:10px;">bursts ${BURSTS.length}/${BURST_CAP} · lit ${litCount}/${MAX_RENDER_VOXELS}</div>`);
   entitiesEl.innerHTML = lines.join("");
 }
 

@@ -22,89 +22,26 @@ let mutebands = false;     // B-key toggles to silence band bursts (entity-only)
 let hudEl, entitiesEl, startEl;
 let hudVisible = false;
 
-// ─── Per-source spawn state ─────────────────────────────────────────
-// Edge-cross + refractory per band, with energy ACCUMULATION between bursts.
-// Each frame we add the band's relativeEnergy into bandEnergyAccum[i].
-// When the band crosses SPAWN_LEVEL and refractory is clear, we fire with
-// intensity = saturating function of the accumulator, then reset it.
-// Net effect: a brief loud band fires a small burst; sustained loud bands
-// fire larger bursts ("batched/aggregated signal"). Sustain re-fire disabled
-// (set to a very large number) so every burst feels like a discrete event.
-// v8 onset detection: per-band SPECTRAL FLUX with ADAPTIVE THRESHOLD.
-// Grounded in Bello et al. 2005 (Eq. 21) + the online median+MAD variant
-// widely used in streaming anomaly detection. Per band, per frame:
-//   flux        = max(0, currentEnergy - lastEnergy)     -- positive Δ only
-//   median      = median of last W flux samples
-//   MAD         = 1.4826 · median(|flux - median|)        -- robust σ
-//   threshold   = median + λ · max(MAD, ε)
-//   fires       = flux > threshold  AND  refractory clear
-// Why median+MAD on flux: both center (median) AND scale (MAD) are outlier-
-// robust, so a "boom da da boom da da" kick pattern at <50% duty cycle has
-// most window samples near zero → median stays low → kick peaks remain many
-// σ above the threshold forever. A constant tone has flux ≈ 0 everywhere
-// → never fires. (A constant tone WITH steady AM at the same period could
-// raise the median; not a realistic music case.)
-const BAND_REFRACTORY = 36;          // ~600ms between fires per band (>100 BPM cap)
-const BAND_WINDOW = 120;             // 2 seconds of flux history at 60fps
-const BAND_MIN_SAMPLES = 12;         // need this many samples before stats are trusted
-const BAND_MAD_FLOOR = 1e-4;         // silence guard: prevents MAD=0 blowups
-const bandLastSpawn   = new Array(14).fill(-999);
-const bandLastEnergy  = new Array(14).fill(0);
-const bandHistory     = Array.from({length: 14}, () => new Float32Array(BAND_WINDOW));
-const bandHistoryWrite = new Array(14).fill(0);
-const bandHistoryCount = new Array(14).fill(0);
-// Scratch buffer reused across band stat computations (avoid GC churn).
-const _bandSortScratch = new Float32Array(BAND_WINDOW);
-const _bandDevScratch  = new Float32Array(BAND_WINDOW);
-
-// ─── v8.1 "decisive firing" gate ────────────────────────────────────
-// Problem this fixes: dominant-only firing already picks ONE band/frame, but
-// in dense music *some* band crosses its λ-threshold almost every frame, so a
-// different band fires nearly every frame (~60/sec) — reads as "all frequency
-// ranges going off indiscriminately." These three knobs make a band fire only
-// when it presents a CLEAR, isolated transient. Dial all three down toward
-// (0, 0, 0) to return to the old permissive behavior.
-//   GLOBAL_REFRACTORY — min frames between ANY two band fires. The single
-//                       biggest "calm the cadence" lever (9 → ≤ ~6-7 fires/sec).
-//   MIN_FIRE_SIGMAS   — absolute σ-above-median floor the winner must clear,
-//                       on top of its per-band λ. Ensures a real transient.
-//   DOMINANCE_MARGIN  — the winner must lead the 2nd-loudest above-threshold
-//                       band by this many σ. When the whole spectrum lights up
-//                       evenly (mush), nothing fires; one band must clearly own
-//                       the moment — i.e. "a clear signal for a given range."
-const GLOBAL_REFRACTORY = 8;     // frames (~130ms) between any two band fires
-const MIN_FIRE_SIGMAS   = 2.8;   // winner must be ≥ this many σ over its median
-const DOMINANCE_MARGIN  = 0.8;   // …and ≥ this many σ clear of the runner-up band
-let bandLastAnySpawn = -999;     // frameTick of the last band burst (any band)
-let bandDominantIdx  = -1;       // current frame's leader band (for HUD highlight)
-
-// Per-band λ gradient: bass needs a stronger transient (~2.6σ) to fire,
-// treble is more sensitive (~1.7σ). Linear by index 0..13. Combined with
-// the per-band lifespan/nodes gradient = bass plays "punchy", treble plays
-// "delicate persistent shimmer".
-function _bandLambdaFor(i) {
-  const t = i / 13;
-  return 2.6 - t * 0.9;             // sub-bass 2.6 → air 1.7
-}
-
-// Compute median + MAD of band i's flux history. Returns null if not enough
-// samples (cold start). Uses sort on a fresh scratch view each call —
-// O(W log W) per band per frame ≈ 800 ops × 14 bands = 11k ops/frame; trivial.
-function _bandStats(i) {
-  const n = bandHistoryCount[i];
-  if (n < BAND_MIN_SAMPLES) return null;
-  const hist = bandHistory[i];
-  const arr = _bandSortScratch.subarray(0, n);
-  for (let k = 0; k < n; k++) arr[k] = hist[k];
-  arr.sort();
-  const median = arr[n >> 1];
-  const dev = _bandDevScratch.subarray(0, n);
-  for (let k = 0; k < n; k++) dev[k] = Math.abs(hist[k] - median);
-  dev.sort();
-  const mad = dev[n >> 1] * 1.4826;
-  const sigma = Math.max(mad, BAND_MAD_FLOOR);
-  return { median, sigma };
-}
+// ─── Band firing (v8.2: viz5-style fixed-threshold dominant) ─────────
+// Replaces v8.1's adaptive median+MAD onset model, which let the dominant
+// band skitter frame-to-frame (it read as "janky"). This is audio-viz5's
+// model ported onto v8's burst engine: every band has a FIXED energy
+// threshold (set in visual/palette.js, calibrated like viz5 — bass very
+// insensitive so rumble is ignored, treble ultra-sensitive so clean
+// transients pop). Each frame we fire the SINGLE band with the highest
+// energy/threshold RATIO among bands over their threshold. Because the
+// thresholds are fixed, the dominant band tracks the music stably (a kick
+// lights bass, a hat lights treble) instead of jumping around.
+//
+// viz5 fires every frame (cheap particles); v8 bursts are heavy branching
+// trees, so we rate-limit with two cooldowns. Raise a value to fire less,
+// lower it to fire more.
+const THRESHOLD_SCALE      = 1.0;  // global sensitivity ×per-band thresholds (↑ = stricter)
+const FIRE_GLOBAL_COOLDOWN = 5;    // min frames between ANY two bursts (~12/sec ceiling)
+const FIRE_BAND_COOLDOWN   = 12;   // min frames before the SAME band can re-fire
+const bandLastSpawn  = new Array(14).fill(-999);   // per-band last-fire frame (frameTickV7)
+let bandLastAnySpawn = -999;       // last-fire frame across all bands
+let bandDominantIdx  = -1;         // current dominant band index (for HUD highlight)
 function _bandLifespanFor(i) {
   const t = i / 13;
   return Math.round(80 + t * 220);   // 80 (bass: short) → 300 (air: long)
@@ -199,84 +136,41 @@ function draw() {
   _renderEntityBars();
 }
 
-// ─── Band burst spawning (v8: spectral flux + median+MAD adaptive) ──
-// Per frame:
-//   1. For each band, compute flux = max(0, currentEnergy - lastEnergy)
-//   2. Push flux to that band's rolling history (BAND_WINDOW samples)
-//   3. Compute median + MAD of history → adaptive threshold = median + λ·MAD
-//   4. Eligible to fire iff flux > threshold AND refractory clear
-//   5. Among all eligible, pick the one with highest (flux - median)/σ
-//   6. Stash median, sigma, threshold, sigmas on the band record for HUD
+// ─── Band burst spawning (v8.2: viz5-style fixed-threshold dominant) ─
+// profileFrame() already filled r.currentEnergy (0..1) and r.threshold for
+// every band this frame. We pick the single band whose energy most exceeds
+// its threshold (highest energy/threshold ratio) and fire ONE burst there,
+// rate-limited by the two cooldowns. No flux / history / σ — just viz5's model.
 function spawnFromBands() {
   if (mutebands) return;
-  if (rms < SILENCE_GATE_RMS) {
-    // Silence: clear lastEnergy so the next sound's flux starts from zero.
-    for (let i = 0; i < frequencyRanges.length; i++) bandLastEnergy[i] = 0;
-    bandDominantIdx = -1;        // drop the HUD leader highlight while quiet
-    return;
-  }
+  if (rms < SILENCE_GATE_RMS) { bandDominantIdx = -1; return; }
 
-  // Find the two highest-σ bands that are above their own adaptive threshold.
-  // leader = the clear standout (also drives the HUD highlight); runnerUp lets
-  // us measure how isolated the leader is (the DOMINANCE_MARGIN test).
-  let leaderIdx = -1, leaderSigmas = -Infinity;
-  let runnerSigmas = -Infinity;
+  // Dominant band = highest energy/threshold ratio among bands over threshold.
+  let domIdx = -1, domRatio = 0;
   for (let i = 0; i < frequencyRanges.length; i++) {
-    const e = frequencyRanges[i].currentEnergy || 0;
-    const flux = Math.max(0, e - bandLastEnergy[i]);
-    bandLastEnergy[i] = e;
-
-    // Append flux to ring buffer
-    bandHistory[i][bandHistoryWrite[i]] = flux;
-    bandHistoryWrite[i] = (bandHistoryWrite[i] + 1) % BAND_WINDOW;
-    if (bandHistoryCount[i] < BAND_WINDOW) bandHistoryCount[i]++;
-
-    const stats = _bandStats(i);
-    if (!stats) continue;     // cold start, not enough samples yet
-
-    const lambda = _bandLambdaFor(i);
-    const threshold = stats.median + lambda * stats.sigma;
-    const sigmas = (flux - stats.median) / stats.sigma;
-
-    // Stash on band record for HUD display.
     const r = frequencyRanges[i];
-    r.fluxValue = flux;
-    r.fluxMedian = stats.median;
-    r.fluxSigma = stats.sigma;
-    r.fluxThreshold = threshold;
-    r.fluxSigmasAbove = sigmas;
-
-    // Rank only bands above their adaptive threshold (refractory checked later
-    // on the winner, so the margin compares genuine simultaneous contenders).
-    if (flux > threshold) {
-      if (sigmas > leaderSigmas) {
-        runnerSigmas = leaderSigmas;   // demote old leader to runner-up
-        leaderSigmas = sigmas;
-        leaderIdx = i;
-      } else if (sigmas > runnerSigmas) {
-        runnerSigmas = sigmas;
-      }
-    }
+    const e = r.currentEnergy || 0;
+    const thr = r.threshold * THRESHOLD_SCALE;
+    if (thr <= 0 || e <= thr) continue;
+    const ratio = e / thr;
+    if (ratio > domRatio) { domRatio = ratio; domIdx = i; }
   }
 
-  bandDominantIdx = leaderIdx;         // HUD reads this (matches what fired)
-  if (leaderIdx < 0) return;
+  bandDominantIdx = domIdx;             // HUD highlight tracks the dominant band
+  if (domIdx < 0) return;
 
-  // Decisive-firing gate: fire the leader only when it is a clear, isolated,
-  // recent-enough transient. (runnerSigmas is -Infinity when the leader is the
-  // only above-threshold band — the clearest case, so the margin auto-passes.)
-  const margin = leaderSigmas - (runnerSigmas > -Infinity ? runnerSigmas : -Infinity);
-  if ((frameTickV7 - bandLastAnySpawn)        <= GLOBAL_REFRACTORY) return;
-  if ((frameTickV7 - bandLastSpawn[leaderIdx]) <= BAND_REFRACTORY)  return;
-  if (leaderSigmas < MIN_FIRE_SIGMAS)                              return;
-  if (margin < DOMINANCE_MARGIN)                                   return;
+  // Rate-limit the heavy bursts: global cooldown caps overall cadence, per-band
+  // cooldown stops one band machine-gunning while it stays dominant.
+  if ((frameTickV7 - bandLastAnySpawn)      <= FIRE_GLOBAL_COOLDOWN) return;
+  if ((frameTickV7 - bandLastSpawn[domIdx]) <= FIRE_BAND_COOLDOWN)   return;
 
-  const lambda = _bandLambdaFor(leaderIdx);
-  // Intensity: σ above λ-threshold, saturating at +4σ → 1.0. Floor at 0.2
-  // so even minimum-fire bursts have a visible footprint.
-  const intensity = Math.max(0.2, Math.min(1, (leaderSigmas - lambda) / 4));
-  _spawnBandBurst(leaderIdx, intensity);
-  bandLastSpawn[leaderIdx] = frameTickV7;
+  // Intensity scales with how far over threshold the band is (viz5 mapped this
+  // to particle count; here it drives burst size). ~0.2 at threshold → 1 near full.
+  const r = frequencyRanges[domIdx];
+  const thr = r.threshold * THRESHOLD_SCALE;
+  const intensity = Math.max(0.2, Math.min(1, (r.currentEnergy - thr) / (1 - thr)));
+  _spawnBandBurst(domIdx, intensity);
+  bandLastSpawn[domIdx] = frameTickV7;
   bandLastAnySpawn = frameTickV7;
 }
 
@@ -465,29 +359,28 @@ function _clamp(v) {
   return Math.max(1, Math.min(VOXEL_GRID - 2, v));
 }
 
-// v8 HUD: per-band row in the band's own RGB color. Bar visualizes flux
-// against its adaptive threshold — threshold sits at the midpoint (char 6),
-// so bars past the middle mean the band is above-threshold (firing-eligible).
-// Numerics show current energy + σ-above-median for flux. Dominant band
-// (the one that actually fired) bold-highlighted.
+// v8.2 HUD: per-band row in the band's own RGB color. Bar shows the band's
+// energy against its FIXED threshold — the threshold sits at the midpoint
+// (char 6), so bars past the middle mean energy > threshold (firing-eligible).
+// Numerics show current energy + its energy/threshold ratio. The dominant band
+// (the one that fires) is bold-highlighted.
 function _renderEntityBars() {
   if (!entitiesEl || !audioReady) return;
 
-  // The leader band is computed once in spawnFromBands; reuse it so the HUD
-  // highlight always matches the band the decisive-firing gate selected.
+  // The dominant band is computed once in spawnFromBands; reuse it so the HUD
+  // highlight always matches the band the firing model selected.
   const dominantIdx = bandDominantIdx;
 
   const lines = frequencyRanges.map((r, i) => {
     const e = r.currentEnergy || 0;
-    const flux = r.fluxValue || 0;
-    const thr = r.fluxThreshold || 0;
-    const sg = r.fluxSigmasAbove || 0;
+    const thr = (r.threshold || 0) * THRESHOLD_SCALE;
+    const ratio = thr > 0 ? e / thr : 0;
     const rgb = r.rgb;
     const colorCss = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
 
-    // Bar: flux as fraction of (2 × threshold). Threshold marker always at
-    // char 6 (midpoint of 12) so bars past midpoint = firing.
-    let barFrac = thr > 0 ? flux / (2 * thr) : 0;
+    // Bar: energy as fraction of (2 × threshold). Threshold marker always at
+    // char 6 (midpoint of 12) so bars past midpoint = above threshold = firing.
+    let barFrac = ratio / 2;
     if (barFrac > 1) barFrac = 1;
     const bars = Math.max(0, Math.min(12, Math.round(barFrac * 12)));
     let bar = "";
@@ -499,12 +392,12 @@ function _renderEntityBars() {
 
     const isDominant = i === dominantIdx;
     const nameWeight = isDominant ? "font-weight:700;" : "";
-    const sigmaStr = (sg >= 0 ? "+" : "") + sg.toFixed(1) + "σ";
+    const ratioStr = "×" + ratio.toFixed(1);
 
     return `<div style="line-height:1.45;">`
       + `<span style="display:inline-block;min-width:78px;text-align:left;color:${colorCss};${nameWeight}">${r.name.toUpperCase()}</span>`
       + ` <span style="color:${colorCss};letter-spacing:0;">${bar}</span>`
-      + ` <span style="color:#666;font-size:10px;">e=${e.toFixed(3)} Δ${sigmaStr}</span>`
+      + ` <span style="color:#666;font-size:10px;">e=${e.toFixed(3)} ${ratioStr}</span>`
       + `</div>`;
   });
 

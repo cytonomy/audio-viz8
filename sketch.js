@@ -57,6 +57,27 @@ const bandHistoryCount = new Array(14).fill(0);
 const _bandSortScratch = new Float32Array(BAND_WINDOW);
 const _bandDevScratch  = new Float32Array(BAND_WINDOW);
 
+// ─── v8.1 "decisive firing" gate ────────────────────────────────────
+// Problem this fixes: dominant-only firing already picks ONE band/frame, but
+// in dense music *some* band crosses its λ-threshold almost every frame, so a
+// different band fires nearly every frame (~60/sec) — reads as "all frequency
+// ranges going off indiscriminately." These three knobs make a band fire only
+// when it presents a CLEAR, isolated transient. Dial all three down toward
+// (0, 0, 0) to return to the old permissive behavior.
+//   GLOBAL_REFRACTORY — min frames between ANY two band fires. The single
+//                       biggest "calm the cadence" lever (9 → ≤ ~6-7 fires/sec).
+//   MIN_FIRE_SIGMAS   — absolute σ-above-median floor the winner must clear,
+//                       on top of its per-band λ. Ensures a real transient.
+//   DOMINANCE_MARGIN  — the winner must lead the 2nd-loudest above-threshold
+//                       band by this many σ. When the whole spectrum lights up
+//                       evenly (mush), nothing fires; one band must clearly own
+//                       the moment — i.e. "a clear signal for a given range."
+const GLOBAL_REFRACTORY = 8;     // frames (~130ms) between any two band fires
+const MIN_FIRE_SIGMAS   = 2.8;   // winner must be ≥ this many σ over its median
+const DOMINANCE_MARGIN  = 0.8;   // …and ≥ this many σ clear of the runner-up band
+let bandLastAnySpawn = -999;     // frameTick of the last band burst (any band)
+let bandDominantIdx  = -1;       // current frame's leader band (for HUD highlight)
+
 // Per-band λ gradient: bass needs a stronger transient (~2.6σ) to fire,
 // treble is more sensitive (~1.7σ). Linear by index 0..13. Combined with
 // the per-band lifespan/nodes gradient = bass plays "punchy", treble plays
@@ -191,11 +212,15 @@ function spawnFromBands() {
   if (rms < SILENCE_GATE_RMS) {
     // Silence: clear lastEnergy so the next sound's flux starts from zero.
     for (let i = 0; i < frequencyRanges.length; i++) bandLastEnergy[i] = 0;
+    bandDominantIdx = -1;        // drop the HUD leader highlight while quiet
     return;
   }
 
-  let dominantIdx = -1;
-  let dominantSigmas = 0;
+  // Find the two highest-σ bands that are above their own adaptive threshold.
+  // leader = the clear standout (also drives the HUD highlight); runnerUp lets
+  // us measure how isolated the leader is (the DOMINANCE_MARGIN test).
+  let leaderIdx = -1, leaderSigmas = -Infinity;
+  let runnerSigmas = -Infinity;
   for (let i = 0; i < frequencyRanges.length; i++) {
     const e = frequencyRanges[i].currentEnergy || 0;
     const flux = Math.max(0, e - bandLastEnergy[i]);
@@ -221,24 +246,38 @@ function spawnFromBands() {
     r.fluxThreshold = threshold;
     r.fluxSigmasAbove = sigmas;
 
-    // Eligible: flux above adaptive threshold AND refractory clear.
+    // Rank only bands above their adaptive threshold (refractory checked later
+    // on the winner, so the margin compares genuine simultaneous contenders).
     if (flux > threshold) {
-      const sinceLast = frameTickV7 - bandLastSpawn[i];
-      if (sinceLast > BAND_REFRACTORY && sigmas > dominantSigmas) {
-        dominantIdx = i;
-        dominantSigmas = sigmas;
+      if (sigmas > leaderSigmas) {
+        runnerSigmas = leaderSigmas;   // demote old leader to runner-up
+        leaderSigmas = sigmas;
+        leaderIdx = i;
+      } else if (sigmas > runnerSigmas) {
+        runnerSigmas = sigmas;
       }
     }
   }
 
-  if (dominantIdx >= 0) {
-    const lambda = _bandLambdaFor(dominantIdx);
-    // Intensity: σ above λ-threshold, saturating at +4σ → 1.0. Floor at 0.2
-    // so even minimum-fire bursts have a visible footprint.
-    const intensity = Math.max(0.2, Math.min(1, (dominantSigmas - lambda) / 4));
-    _spawnBandBurst(dominantIdx, intensity);
-    bandLastSpawn[dominantIdx] = frameTickV7;
-  }
+  bandDominantIdx = leaderIdx;         // HUD reads this (matches what fired)
+  if (leaderIdx < 0) return;
+
+  // Decisive-firing gate: fire the leader only when it is a clear, isolated,
+  // recent-enough transient. (runnerSigmas is -Infinity when the leader is the
+  // only above-threshold band — the clearest case, so the margin auto-passes.)
+  const margin = leaderSigmas - (runnerSigmas > -Infinity ? runnerSigmas : -Infinity);
+  if ((frameTickV7 - bandLastAnySpawn)        <= GLOBAL_REFRACTORY) return;
+  if ((frameTickV7 - bandLastSpawn[leaderIdx]) <= BAND_REFRACTORY)  return;
+  if (leaderSigmas < MIN_FIRE_SIGMAS)                              return;
+  if (margin < DOMINANCE_MARGIN)                                   return;
+
+  const lambda = _bandLambdaFor(leaderIdx);
+  // Intensity: σ above λ-threshold, saturating at +4σ → 1.0. Floor at 0.2
+  // so even minimum-fire bursts have a visible footprint.
+  const intensity = Math.max(0.2, Math.min(1, (leaderSigmas - lambda) / 4));
+  _spawnBandBurst(leaderIdx, intensity);
+  bandLastSpawn[leaderIdx] = frameTickV7;
+  bandLastAnySpawn = frameTickV7;
 }
 
 // Pitch-to-position mapping (v5 idea in 3D). Band index → 3D zone in the
@@ -434,17 +473,9 @@ function _clamp(v) {
 function _renderEntityBars() {
   if (!entitiesEl || !audioReady) return;
 
-  // Recompute dominant band (same selection rule as spawnFromBands).
-  let dominantIdx = -1;
-  let dominantSigmas = 0;
-  for (let i = 0; i < frequencyRanges.length; i++) {
-    const r = frequencyRanges[i];
-    if (r.fluxValue === undefined || r.fluxThreshold === undefined) continue;
-    if (r.fluxValue > r.fluxThreshold && r.fluxSigmasAbove > dominantSigmas) {
-      dominantSigmas = r.fluxSigmasAbove;
-      dominantIdx = i;
-    }
-  }
+  // The leader band is computed once in spawnFromBands; reuse it so the HUD
+  // highlight always matches the band the decisive-firing gate selected.
+  const dominantIdx = bandDominantIdx;
 
   const lines = frequencyRanges.map((r, i) => {
     const e = r.currentEnergy || 0;
